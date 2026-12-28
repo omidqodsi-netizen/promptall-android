@@ -638,6 +638,15 @@ fun AiGenerateScreen(
                             }
                         }
                         when {
+                            pending != null && state.blockedPurchase == pending.purchaseId -> {
+                                item {
+                                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("پیگیری خرید ${pending.purchaseId} • بدون ساخت دوباره", color = AiMuted, fontSize = 12.sp)
+                                        Spacer(Modifier.height(8.dp))
+                                        PrimaryActionButton("بررسی نتیجه ساخت", Icons.Default.CloudDone, { vm.checkPurchaseResult(pending) })
+                                    }
+                                }
+                            }
                             pending != null -> {
                                 item {
                                     RecoveryCard(

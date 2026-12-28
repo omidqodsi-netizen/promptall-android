@@ -222,7 +222,7 @@ def main() -> None:
     source = SCREEN.read_text(encoding='utf-8')
     gradle = GRADLE.read_text(encoding='utf-8')
     viewmodel = VIEWMODEL.read_text(encoding='utf-8')
-    if any(f'versionCode = {code}' in gradle for code in (31010, 31011)) and 'fun connectBazaar()' in source:
+    if any(f'versionCode = {code}' in gradle for code in (31010, 31011, 31012)) and 'fun connectBazaar()' in source:
         print('Fix is already applied. Nothing changed.')
         return
     if 'versionCode = 31009' not in gradle or 'versionName = "3.10.9"' not in gradle:

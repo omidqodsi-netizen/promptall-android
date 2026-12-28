@@ -77,6 +77,7 @@ data class PendingAiPurchase(
 data class AiImageUiState(
     val loading: Boolean = true,
     val profileLoading: Boolean = false,
+    val blockedPurchase: Long? = null,
     val historyFailed: Boolean = false,
     val config: AiAppConfig? = null,
     val profile: AiProfile? = null,
@@ -602,7 +603,21 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun storageFailure(message: String): Boolean =
+        message.contains("ذخیره") && (message.contains("خروجی") || message.contains("تصویر")) &&
+            (message.contains("ناموفق") || message.contains("نیاز به بررسی"))
+
+    private fun holdForReview(id: Long) {
+        _state.value = _state.value.copy(
+            blockedPurchase = id, generating = false, reconciling = false,
+            generationPostId = null, checkoutStage = null,
+            error = "ذخیره تصویر نیاز به بررسی دارد. فقط نتیجه را بررسی کن و دوباره پرداخت نکن. شماره خرید $id",
+        )
+    }
+
     fun generate(postId: Long, purchaseId: Long) {
+        val ui = _state.value
+        if (ui.generating || ui.checkoutStage != null || ui.reconciling) return
         val pending = identity.pendingPurchaseById(purchaseId)
         if (pending == null || pending.postId != postId) {
             _state.value = _state.value.copy(error = "این خرید برای پرامپت دیگری ثبت شده است و برای تصویر فعلی قابل استفاده نیست.")
@@ -617,9 +632,20 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             _state.value = _state.value.copy(checkoutStage = "در حال بررسی وضعیت ساخت…")
             // First ask the server. If a timed-out request already completed, never generate twice.
             val preflight = runCatching { api.purchaseStatus(identity.token(), purchaseId) }.getOrNull()
-            if (preflight != null && applyPurchaseStatus(pending, preflight)) return@launch
-            if (preflight?.status == "generating") {
+            if (preflight == null || !preflight.success || preflight.purchaseId != purchaseId || preflight.postId != postId) {
+                showError("وضعیت خرید تأیید نشد. فقط نتیجه را بررسی کن. شماره خرید $purchaseId")
+                return@launch
+            }
+            if (applyPurchaseStatus(pending, preflight)) return@launch
+            if (preflight.status == "generating") {
                 reconcileAmbiguousGeneration(pending)
+                return@launch
+            }
+
+            if (!preflight.paid || !preflight.canGenerate || preflight.status !in setOf("consumed", "generation_failed") ||
+                storageFailure(preflight.errorMessage.orEmpty())) {
+                if (storageFailure(preflight.errorMessage.orEmpty())) holdForReview(purchaseId)
+                else showError(preflight.errorMessage.orEmpty().ifBlank { "مجوز ساخت تأیید نشد. شماره خرید $purchaseId" })
                 return@launch
             }
 
@@ -651,7 +677,11 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }.onSuccess { response ->
-                if (response.imageUrl.isNotBlank()) recordReady(response.generationId)
+                if (!response.success || response.imageUrl.isNullOrBlank()) {
+                    reconcileAmbiguousGeneration(pending)
+                    return@onSuccess
+                }
+                recordReady(response.generationId)
                 identity.removePendingPurchase(purchaseId)
                 _state.value = _state.value.copy(
                     generating = false,
@@ -671,6 +701,12 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 // Reconcile with the authoritative server state instead of surfacing a
                 // false failure or starting another paid flow.
                 val httpCode = (error as? HttpException)?.code()
+                if (httpCode == 500 || httpCode == 422) {
+                    val message = humanError(error, "نتیجه دریافت نشد. شماره خرید $purchaseId")
+                    if (storageFailure(message)) holdForReview(purchaseId)
+                    else _state.value = _state.value.copy(generating = false, generationPostId = null, checkoutStage = null, error = message)
+                    return@onFailure
+                }
                 if (isAmbiguousNetworkFailure(error) || httpCode in setOf(408, 409, 499, 504, 520, 522, 524)) {
                     reconcileAmbiguousGeneration(pending)
                 } else {
@@ -761,15 +797,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                         return
                     }
                     "consumed" -> {
-                        // The server released an orphaned/stale generation lock. The
-                        // same paid credit is ready again, so retry automatically.
                         _state.value = _state.value.copy(
-                            reconciling = false,
-                            checkoutStage = "در حال ادامه ساخت بدون پرداخت مجدد…",
-                            generationPostId = null,
-                            error = null,
+                            reconciling = false, checkoutStage = null, generationPostId = null,
+                            error = "نتیجه ساخت هنوز تأیید نشده. درخواست مجدد ارسال نشد. ابتدا نتیجه را بررسی کن.",
                         )
-                        generate(pending.postId, pending.purchaseId)
                         return
                     }
                     "used" -> {
@@ -805,6 +836,15 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         surfaceCompletedResult: Boolean = true,
     ): Boolean {
         if (status.postId != 0L && status.postId != pending.postId) return false
+
+        if (status.purchaseId != pending.purchaseId || !status.success) return false
+        if (status.status == "generation_failed" && storageFailure(status.errorMessage.orEmpty())) {
+            if (surfaceCompletedResult) holdForReview(pending.purchaseId)
+            return false
+        }
+        if (_state.value.blockedPurchase == pending.purchaseId && (status.completed || status.status == "consumed")) {
+            _state.value = _state.value.copy(blockedPurchase = null, error = null)
+        }
 
         identity.refreshPendingPromptMetadata(
             id = pending.purchaseId,
