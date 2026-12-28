@@ -36,6 +36,7 @@ interface AiImageApi {
         @Body request: ConsumedPurchaseRequest,
     ): BasicSuccessResponse
 
+    @retrofit2.http.Headers("Cache-Control: no-cache, no-store")
     @GET("wp-json/promptall-ai/v1/app/purchase/status")
     suspend fun purchaseStatus(
         @Header("X-PromptAll-App-Token") token: String,
@@ -127,6 +128,7 @@ data class ConsumedPurchaseRequest(
 data class ReplacePurchaseRequest(
     @SerializedName("purchase_id") val purchaseId: Long,
     @SerializedName("post_id") val postId: Long,
+    @SerializedName("retry_generation_id") val retryGenerationId: Long = 0,
 )
 
 data class ReplacePurchaseResponse(
@@ -144,6 +146,8 @@ data class BasicSuccessResponse(
 )
 
 data class PurchaseStatusResponse(
+    val storageRetryId: Long = 0,
+    val storageHeld: Boolean = false,
     val success: Boolean = false,
     val purchaseId: Long = 0,
     val postId: Long = 0,

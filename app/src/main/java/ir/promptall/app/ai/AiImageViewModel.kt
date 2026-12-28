@@ -77,7 +77,7 @@ data class PendingAiPurchase(
 data class AiImageUiState(
     val loading: Boolean = true,
     val profileLoading: Boolean = false,
-    val blockedPurchase: Long? = null,
+    val storageHolds: Map<Long, Long> = emptyMap(),
     val historyFailed: Boolean = false,
     val config: AiAppConfig? = null,
     val profile: AiProfile? = null,
@@ -289,16 +289,11 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             .filter { it.postId != postId }
             .sortedByDescending { it.createdAt }
 
-    fun abandonPendingPurchase(purchaseId: Long) {
-        identity.removePendingPurchase(purchaseId)
-        refreshPendingState(activeId = null)
-    }
-
     fun replacePendingPurchaseForPrompt(
         pending: PendingAiPurchase,
         prompt: PromptDto,
         onReady: (PendingAiPurchase) -> Unit,
-        onCannotReuse: (() -> Unit)? = null,
+        retryId: Long = 0L,
     ) {
         val ui = _state.value
         if (ui.checkoutStage != null || ui.referencePreparing || ui.generating || ui.reconciling) return
@@ -318,10 +313,37 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 error = null,
             )
             try {
-                api.replacePurchase(
-                    token,
-                    ReplacePurchaseRequest(pending.purchaseId, prompt.id),
-                )
+                val current = api.purchaseStatus(token, pending.purchaseId)
+                check(current.success && current.purchaseId == pending.purchaseId)
+                if (current.postId != pending.postId) {
+                    // A previous transfer may have committed before its response was lost.
+                    if (current.postId == prompt.id && current.status == "consumed" && current.paid) {
+                        identity.replacePendingPurchase(pending.purchaseId, prompt, _state.value.referencePath, _state.value.referenceMime)
+                        refreshPendingState(pending.purchaseId)
+                        _state.value = _state.value.copy(storageHolds = _state.value.storageHolds - pending.purchaseId)
+                        showError("انتقال قبلاً انجام شده. ادامه با اعتبار قبلی را بزن.")
+                    } else showError("پرامپت خرید روی سرور تغییر کرده. نتیجه را بررسی کن.")
+                    return@launch
+                }
+                if (current.completed || current.status == "used") {
+                    applyPurchaseStatus(pending, current, surfaceCompletedResult = false)
+                    showError("نتیجه قبلی آماده است. تصاویر من را باز کن. خرید جدیدی انجام نشد.")
+                    return@launch
+                }
+                if (current.storageHeld || storageFailure(current.errorMessage.orEmpty())) {
+                    rememberHold(pending.purchaseId, current.storageRetryId)
+                    if (retryId <= 0L || retryId != current.storageRetryId) {
+                        showError("وضعیت خرید قبلی تغییر کرده. گزینه‌های همان خرید را بررسی کن.")
+                        return@launch
+                    }
+                } else if (retryId != 0L || current.status == "generating") {
+                    showError("وضعیت خرید تغییر کرده. ابتدا نتیجه را بررسی کن.")
+                    refreshPendingPurchase(pending)
+                    return@launch
+                }
+                val reply = api.replacePurchase(token, ReplacePurchaseRequest(pending.purchaseId, prompt.id, retryId))
+                check(reply.success && reply.purchaseId == pending.purchaseId && reply.postId == prompt.id)
+                _state.value = _state.value.copy(storageHolds = _state.value.storageHolds - pending.purchaseId)
                 identity.replacePendingPurchase(
                     id = pending.purchaseId,
                     post = prompt,
@@ -332,7 +354,8 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 val updated = identity.pendingPurchaseById(pending.purchaseId)
                 _state.value = _state.value.copy(checkoutStage = null, error = null)
                 if (updated != null) {
-                    onReady(updated)
+                    if (reply.status == "consumed") generate(prompt.id, updated.purchaseId)
+                    else onReady(updated)
                 } else {
                     _state.value = _state.value.copy(error = "اطلاعات ساخت جایگزین روی دستگاه پیدا نشد.")
                 }
@@ -345,7 +368,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                             identity.removePendingPurchase(pending.purchaseId)
                             refreshPendingState(activeId = null)
                             _state.value = _state.value.copy(checkoutStage = null, error = null)
-                            onCannotReuse?.invoke()
+                            showError("خرید قبلی کامل شده. تصاویر من را بررسی کن.")
                         }
                         latest?.status == "generating" -> {
                             _state.value = _state.value.copy(
@@ -375,6 +398,8 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         if (token.isBlank()) return
         viewModelScope.launch {
             val status = runCatching { api.purchaseStatus(token, pending.purchaseId) }.getOrNull() ?: return@launch
+            if (identity.pendingPurchaseById(pending.purchaseId)?.postId != pending.postId) return@launch
+            if (status.storageHeld && _state.value.checkoutStage != null) return@launch
             applyPurchaseStatus(
                 pending = pending,
                 status = status,
@@ -475,8 +500,8 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                         orderId = purchase.orderId,
                         developerPayload = purchase.payload.ifBlank { prepared.payload },
                     ),
-                )
-            }.onSuccess {
+                ).also { check(it.success && it.verified) }
+            }.onSuccess { confirmation ->
                 identity.removeDuplicateReceiptPendings(
                     keepId = prepared.purchaseId,
                     productId = prepared.productId,
@@ -485,7 +510,14 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 )
                 refreshPendingState(activeId = prepared.purchaseId)
                 _state.value = _state.value.copy(checkoutStage = "پرداخت تأیید شد؛ آماده‌سازی ساخت…")
-                onVerified()
+                if (confirmation.needsConsume) {
+                    onVerified()
+                } else {
+                    _state.value = _state.value.copy(checkoutStage = null)
+                    val saved = identity.pendingPurchaseById(prepared.purchaseId)
+                    if (saved != null) generate(saved.postId, saved.purchaseId)
+                    else showError("برای مشاهده نتیجه، تصاویر من را بررسی کن.")
+                }
             }.onFailure {
                 _state.value = _state.value.copy(
                     checkoutStage = null,
@@ -501,6 +533,44 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             purchase,
             onVerified,
         )
+    }
+
+    // A saved Bazaar receipt is not evidence that consumption is still required.
+    // Ask the authenticated server first. Only the matching paid credit may resume.
+    fun resumePurchase(pending: PendingAiPurchase, onBillingRequired: (Boolean) -> Unit) {
+        val ui = _state.value
+        if (ui.checkoutStage != null || ui.generating || ui.reconciling || ui.referencePreparing) return
+        _state.value = ui.copy(checkoutStage = "در حال بررسی اعتبار خرید قبلی…", error = null)
+        viewModelScope.launch {
+            val status = runCatching { api.purchaseStatus(identity.token(), pending.purchaseId) }
+                .getOrElse {
+                    showError(humanError(it, "بررسی خرید انجام نشد. پرداخت را تکرار نکن."))
+                    return@launch
+                }
+            val local = identity.pendingPurchaseById(pending.purchaseId)
+            if (local?.postId != pending.postId && !status.completed) {
+                showError("وضعیت خرید تغییر کرده. تصاویر من را بررسی کن.")
+                return@launch
+            }
+            when (resumeRoute(status, pending.purchaseId, pending.postId)) {
+                ResumeRoute.RESULT -> applyPurchaseStatus(pending, status)
+                ResumeRoute.WAIT -> reconcileAmbiguousGeneration(pending)
+                ResumeRoute.HOLD -> {
+                    rememberHold(pending.purchaseId, status.storageRetryId)
+                    holdForReview(pending.purchaseId)
+                }
+                ResumeRoute.GENERATE -> {
+                    _state.value = _state.value.copy(checkoutStage = null)
+                    // generate performs a second status check before uploading the photo.
+                    generate(pending.postId, pending.purchaseId)
+                }
+                ResumeRoute.VERIFY, ResumeRoute.CONSUME -> {
+                    _state.value = _state.value.copy(checkoutStage = null)
+                    onBillingRequired(status.status == "verified")
+                }
+                ResumeRoute.STOP -> showError("مجوز ادامه خرید ${pending.purchaseId} تأیید نشد. دوباره پرداخت نکن. نتیجه را بررسی کن.")
+            }
+        }
     }
 
     fun verifyStoredReceipt(pending: PendingAiPurchase, onVerified: () -> Unit) {
@@ -520,10 +590,17 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                         orderId = pending.orderId.orEmpty(),
                         developerPayload = pending.payload,
                     ),
-                )
-            }.onSuccess {
+                ).also { check(it.success && it.verified) }
+            }.onSuccess { confirmation ->
                 _state.value = _state.value.copy(checkoutStage = "خرید قبلی تأیید شد؛ ادامه ساخت…")
-                onVerified()
+                if (confirmation.needsConsume) {
+                    onVerified()
+                } else {
+                    _state.value = _state.value.copy(checkoutStage = null)
+                    val saved = identity.pendingPurchaseById(pending.purchaseId)
+                    if (saved != null) generate(saved.postId, saved.purchaseId)
+                    else showError("برای مشاهده نتیجه، تصاویر من را بررسی کن.")
+                }
             }.onFailure {
                 _state.value = _state.value.copy(
                     checkoutStage = null,
@@ -547,7 +624,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                     api.confirmConsumed(
                         identity.token(),
                         ConsumedPurchaseRequest(pending.purchaseId, purchaseToken),
-                    )
+                    ).also { check(it.success && it.consumed) }
                 }
                 if (result.isSuccess) {
                     refreshPendingState(activeId = pending.purchaseId)
@@ -556,6 +633,11 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                     return@launch
                 }
                 last = result.exceptionOrNull()
+                if ((last as? HttpException)?.code() == 502) {
+                    showError(humanError(last ?: Exception(), "تأیید خرید در دسترس نیست. پرداخت را تکرار نکن."))
+                    onFailure?.invoke()
+                    return@launch
+                }
                 if (attempt < 4) delay(650L * (attempt + 1))
             }
             _state.value = _state.value.copy(
@@ -566,52 +648,42 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun checkPurchaseResult(pending: PendingAiPurchase, silent: Boolean = false, onUnfinished: (() -> Unit)? = null) {
+    fun checkPurchaseResult(pending: PendingAiPurchase) {
+        val ui = _state.value
+        if (ui.checkoutStage != null || ui.generating || ui.reconciling) return
+        _state.value = ui.copy(reconciling = true, generationPostId = pending.postId,
+            checkoutStage = "در حال بررسی نتیجه روی سرور…", error = null)
         viewModelScope.launch {
-            if (!silent) {
-                _state.value = _state.value.copy(reconciling = true, generationPostId = pending.postId, checkoutStage = "در حال بررسی نتیجه روی سرور…", error = null)
-            }
             val result = runCatching { api.purchaseStatus(identity.token(), pending.purchaseId) }
-            result.onSuccess { status ->
-                val completed = applyPurchaseStatus(pending, status)
-                if (!completed) {
-                    if (!silent) {
-                        _state.value = _state.value.copy(
-                            reconciling = false,
-                            generationPostId = null,
-                            checkoutStage = null,
-                            error = when (status.status) {
-                                "generating" -> "ساخت تصویر هنوز روی سرور در حال انجام است. چند لحظه دیگر «بررسی نتیجه» را بزنید."
-                                "generation_failed" -> status.errorMessage.ifBlank { "ساخت قبلی ناموفق بود؛ بدون پرداخت مجدد می‌توانید دوباره تلاش کنید." }
-                                else -> null
-                            },
-                        )
-                    }
-                    onUnfinished?.invoke()
+            val status = result.getOrNull()
+            val message = if (status == null) {
+                humanError(result.exceptionOrNull() ?: Exception(), "بررسی وضعیت سفارش انجام نشد.")
+            } else if (!status.success || status.purchaseId != pending.purchaseId || status.postId != pending.postId) {
+                "وضعیت این سفارش قابل تأیید نیست. پرداخت را تکرار نکن."
+            } else {
+                if (applyPurchaseStatus(pending, status)) return@launch
+                when (resumeRoute(status, pending.purchaseId, pending.postId)) {
+                    ResumeRoute.WAIT -> "ساخت هنوز در حال انجام است. کمی بعد نتیجه را بررسی کن."
+                    ResumeRoute.GENERATE -> "اعتبار خرید آماده است. با «ادامه بدون پرداخت مجدد» ساخت را شروع کن."
+                    ResumeRoute.HOLD -> status.errorMessage.orEmpty().ifBlank { "ذخیره تصویر نیاز به بررسی دارد." }
+                    ResumeRoute.VERIFY, ResumeRoute.CONSUME -> "تأیید پرداخت کامل نشده. خرید قبلی را پیگیری کن."
+                    else -> status.errorMessage.orEmpty().ifBlank { "تصاویر من را بررسی کن. دوباره پرداخت نکن." }
                 }
-            }.onFailure {
-                if (!silent) {
-                    _state.value = _state.value.copy(
-                        reconciling = false,
-                        generationPostId = null,
-                        checkoutStage = null,
-                        error = humanError(it, "بررسی وضعیت سفارش انجام نشد."),
-                    )
-                }
-                onUnfinished?.invoke()
             }
+            _state.value = _state.value.copy(reconciling = false, generationPostId = null, checkoutStage = null, error = message)
         }
     }
 
-    private fun storageFailure(message: String): Boolean =
-        message.contains("ذخیره") && (message.contains("خروجی") || message.contains("تصویر")) &&
-            (message.contains("ناموفق") || message.contains("نیاز به بررسی"))
+    private fun rememberHold(id: Long, retryId: Long) {
+        _state.value = _state.value.copy(storageHolds = _state.value.storageHolds + (id to retryId))
+    }
 
     private fun holdForReview(id: Long) {
+        rememberHold(id, _state.value.storageHolds[id] ?: 0L)
         _state.value = _state.value.copy(
-            blockedPurchase = id, generating = false, reconciling = false,
+            generating = false, reconciling = false,
             generationPostId = null, checkoutStage = null,
-            error = "ذخیره تصویر نیاز به بررسی دارد. فقط نتیجه را بررسی کن و دوباره پرداخت نکن. شماره خرید $id",
+            error = "ذخیره تصویر کامل نشد. ابتدا نتیجه همین خرید را بررسی کن. شماره خرید $id",
         )
     }
 
@@ -637,6 +709,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             if (applyPurchaseStatus(pending, preflight)) return@launch
+            if (preflight.storageHeld) {
+                holdForReview(purchaseId)
+                return@launch
+            }
             if (preflight.status == "generating") {
                 reconcileAmbiguousGeneration(pending)
                 return@launch
@@ -703,7 +779,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                 val httpCode = (error as? HttpException)?.code()
                 if (httpCode == 500 || httpCode == 422) {
                     val message = humanError(error, "نتیجه دریافت نشد. شماره خرید $purchaseId")
-                    if (storageFailure(message)) holdForReview(purchaseId)
+                    if (storageFailure(message)) {
+                        holdForReview(purchaseId)
+                        refreshPendingPurchase(pending)
+                    }
                     else _state.value = _state.value.copy(generating = false, generationPostId = null, checkoutStage = null, error = message)
                     return@onFailure
                 }
@@ -723,21 +802,6 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }
-        }
-    }
-
-    fun retryGeneration(postId: Long, purchaseId: Long? = null) {
-        val pending = purchaseId?.let(identity::pendingPurchaseById) ?: pendingPurchaseFor(postId)
-        if (pending == null || pending.postId != postId) {
-            _state.value = _state.value.copy(error = "خرید آماده‌ای برای این پرامپت پیدا نشد.")
-            return
-        }
-        if (pending.purchaseToken.isNullOrBlank()) {
-            _state.value = _state.value.copy(error = "رسید پرداخت این پرامپت هنوز تأیید نشده است؛ ابتدا خرید قبلی را بازیابی کنید.")
-            return
-        }
-        checkPurchaseResult(pending, silent = true) {
-            generate(postId, pending.purchaseId)
         }
     }
 
@@ -784,6 +848,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             val status = runCatching { api.purchaseStatus(identity.token(), pending.purchaseId) }.getOrNull()
             if (status != null) {
                 if (applyPurchaseStatus(pending, status)) return
+                if (status.storageHeld) {
+                    holdForReview(pending.purchaseId)
+                    return
+                }
 
                 when (status.status) {
                     "generation_failed" -> {
@@ -838,12 +906,17 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         if (status.postId != 0L && status.postId != pending.postId) return false
 
         if (status.purchaseId != pending.purchaseId || !status.success) return false
-        if (status.status == "generation_failed" && storageFailure(status.errorMessage.orEmpty())) {
-            if (surfaceCompletedResult) holdForReview(pending.purchaseId)
+        val local = identity.pendingPurchaseById(pending.purchaseId)
+        if (local != null && local.postId != pending.postId) return false
+        if (status.storageHeld || (status.status == "generation_failed" && storageFailure(status.errorMessage.orEmpty()))) {
+            rememberHold(pending.purchaseId, status.storageRetryId)
+            if (surfaceCompletedResult && _state.value.checkoutStage == null && !_state.value.generating) {
+                holdForReview(pending.purchaseId)
+            }
             return false
         }
-        if (_state.value.blockedPurchase == pending.purchaseId && (status.completed || status.status == "consumed")) {
-            _state.value = _state.value.copy(blockedPurchase = null, error = null)
+        if (pending.purchaseId in _state.value.storageHolds && (status.completed || status.status == "consumed")) {
+            _state.value = _state.value.copy(storageHolds = _state.value.storageHolds - pending.purchaseId)
         }
 
         identity.refreshPendingPromptMetadata(
@@ -964,6 +1037,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         }.getOrNull()
         val combined = ((serverMessage ?: "") + " " + raw).lowercase()
         return when {
+            code == 502 && serverMessage.orEmpty().contains("بازار") -> "پاسخ معتبر از بازار دریافت نشد. پرداخت را تکرار نکن. کمی بعد وضعیت خرید را بررسی کن."
             combined.contains("pre-consume quota") || combined.contains("remaining user quota") || combined.contains("required pre-consume quota") || combined.contains("insufficient balance") || combined.contains("هیچ مسیر سازگار") || combined.contains("chat multimodal") || combined.contains("images/edits") -> "سیستم ساخت تصویر موقتاً با مشکل روبه‌رو شده است. اعتبار شما محفوظ است و از بخش پروفایل می‌توانید اعتبار باقی‌مانده را ببینید و بعداً دوباره تلاش کنید."
             code == 401 || raw.contains("401") -> "نشست برنامه منقضی شده است. برنامه را دوباره باز کنید."
             code == 402 || raw.contains("402") -> serverMessage ?: "پرداخت این درخواست کامل یا معتبر نشده است."
@@ -1214,3 +1288,22 @@ private class AiAppIdentity(context: Context) {
             .apply()
     }
 }
+
+
+private enum class ResumeRoute { RESULT, WAIT, HOLD, GENERATE, VERIFY, CONSUME, STOP }
+
+private fun resumeRoute(s: PurchaseStatusResponse, purchase: Long, post: Long): ResumeRoute = when {
+    !s.success || purchase <= 0L || post <= 0L || s.purchaseId != purchase || s.postId != post -> ResumeRoute.STOP
+    s.completed && !s.imageUrl.isNullOrBlank() -> ResumeRoute.RESULT
+    s.completed || s.status == "used" || s.status == "superseded" -> ResumeRoute.STOP
+    s.storageHeld || storageFailure(s.errorMessage.orEmpty()) -> ResumeRoute.HOLD
+    s.generating || s.status == "generating" -> ResumeRoute.WAIT
+    s.paid && s.canGenerate && (s.status == "consumed" || (s.status == "generation_failed" && s.retryable)) -> ResumeRoute.GENERATE
+    s.status == "verified" && s.paid && !s.canGenerate -> ResumeRoute.CONSUME
+    s.status == "prepared" && !s.paid && !s.canGenerate -> ResumeRoute.VERIFY
+    else -> ResumeRoute.STOP
+}
+
+private fun storageFailure(message: String): Boolean =
+        message.contains("ذخیره") && (message.contains("خروجی") || message.contains("تصویر")) &&
+            (message.contains("ناموفق") || message.contains("نیاز به بررسی"))

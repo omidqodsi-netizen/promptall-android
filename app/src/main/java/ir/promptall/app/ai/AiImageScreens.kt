@@ -415,11 +415,13 @@ fun AiGenerateScreen(
     val currentReconciling = state.reconciling && state.generationPostId == prompt.id
     val saveImage = rememberImageSaveAction()
 
-    LaunchedEffect(pending?.purchaseId) {
+    LaunchedEffect(prompt.id, pending?.purchaseId, state.loading) {
+        if (state.loading) return@LaunchedEffect
         if (state.checkoutStage != null || state.generating || state.reconciling) return@LaunchedEffect
         pending?.let { vm.refreshPendingPurchase(it, surfaceCompletedResult = true) }
     }
-    LaunchedEffect(otherPending?.purchaseId) {
+    LaunchedEffect(prompt.id, otherPending?.purchaseId, state.loading) {
+        if (state.loading) return@LaunchedEffect
         otherPending?.let { vm.refreshPendingPurchase(it, surfaceCompletedResult = false) }
     }
 
@@ -443,28 +445,35 @@ fun AiGenerateScreen(
         )
     }
 
-    fun recoverPurchase(p: PendingAiPurchase, onUnavailable: (() -> Unit)? = null) {
-        if (!bazaarConnected || recoveryBusy) return
+    fun resumeBilling(p: PendingAiPurchase, verified: Boolean) {
+        if (recoveryBusy) return
+        if (!billing.isConnected()) {
+            connectBazaar()
+            vm.showError("پس از اتصال به بازار، ادامه خرید قبلی را بزن.")
+            return
+        }
         recoveryBusy = true
         val token = p.purchaseToken
         if (!token.isNullOrBlank()) {
-            vm.verifyStoredReceipt(p) { finishConsumeAndGenerate(p, token) }
+            if (verified) finishConsumeAndGenerate(p, token)
+            else vm.verifyStoredReceipt(p) { finishConsumeAndGenerate(p, token) }
             return
         }
         billing.findPendingPurchase(p.productId, p.payload) { purchase, error ->
             if (purchase == null) {
                 recoveryBusy = false
-                if (onUnavailable != null) {
-                    onUnavailable()
-                } else {
-                    vm.showError(error ?: "خرید نیمه‌تمام در حساب بازار پیدا نشد.")
-                }
+                vm.showError(error ?: "خرید قبلی در بازار پیدا نشد. پرداخت جدیدی شروع نشد.")
             } else {
                 vm.verifyRecoveredPurchase(p, purchase) {
                     finishConsumeAndGenerate(p, purchase.purchaseToken)
                 }
             }
         }
+    }
+
+    fun recoverPurchase(p: PendingAiPurchase) {
+        if (recoveryBusy) return
+        vm.resumePurchase(p) { verified -> resumeBilling(p, verified) }
     }
 
     fun startNewPurchase() {
@@ -566,7 +575,7 @@ fun AiGenerateScreen(
                     item {
                         FaceUploadCard(
                             state = state,
-                            locked = currentGenerating || currentReconciling || state.checkoutStage != null || pending != null,
+                            locked = currentGenerating || currentReconciling || state.checkoutStage != null || (pending != null && pending.purchaseId !in state.storageHolds),
                             onGallery = { galleryPicker.launch("image/*") },
                             onCamera = {
                                 val dir = File(context.cacheDir, "camera").apply { mkdirs() }
@@ -637,13 +646,26 @@ fun AiGenerateScreen(
                                 }
                             }
                         }
+                        val prior = pending ?: otherPending
+                        val retryId = prior?.let { state.storageHolds[it.purchaseId] }
                         when {
-                            pending != null && state.blockedPurchase == pending.purchaseId -> {
-                                item {
-                                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text("پیگیری خرید ${pending.purchaseId} • بدون ساخت دوباره", color = AiMuted, fontSize = 12.sp)
-                                        Spacer(Modifier.height(8.dp))
-                                        PrimaryActionButton("بررسی نتیجه ساخت", Icons.Default.CloudDone, { vm.checkPurchaseResult(pending) })
+                            prior != null && retryId != null -> item {
+                                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("پیگیری خرید ${prior.purchaseId} • ${prior.promptTitle}", color = AiMuted, fontSize = 12.sp)
+                                    Spacer(Modifier.height(8.dp))
+                                    PrimaryActionButton("بررسی نتیجه قبلی", Icons.Default.CloudDone, { vm.checkPurchaseResult(prior) })
+                                    if (retryId > 0L) {
+                                        Text("نسخه پشتیبان پیدا نشد. یک بار می‌توانی از همین اعتبار استفاده کنی. ساخت دوباره برای سرویس هزینه دارد.",
+                                            color = AiOrange, fontSize = 12.sp, modifier = Modifier.padding(vertical = 10.dp))
+                                        OutlinedButton(onClick = {
+                                            vm.replacePendingPurchaseForPrompt(prior, prompt,
+                                                onReady = { recoverPurchase(it) }, retryId = retryId)
+                                        }, enabled = !state.referencePreparing && !state.referencePath.isNullOrBlank(),
+                                            modifier = Modifier.fillMaxWidth()) {
+                                            Text(if (prior.postId == prompt.id) "ساخت دوباره با اعتبار قبلی" else "جایگزینی و ساخت با اعتبار قبلی")
+                                        }
+                                    } else {
+                                        Text("اگر نتیجه آماده نشد، شماره همین خرید را به پشتیبانی بده.", color = AiMuted, fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -668,36 +690,31 @@ fun AiGenerateScreen(
                                             vm.replacePendingPurchaseForPrompt(
                                                 pending = otherPending,
                                                 prompt = prompt,
-                                                onReady = { replaced ->
-                                                    recoverPurchase(
-                                                        replaced,
-                                                        onUnavailable = {
-                                                            vm.abandonPendingPurchase(replaced.purchaseId)
-                                                            startNewPurchase()
-                                                        },
-                                                    )
-                                                },
-                                                onCannotReuse = ::startNewPurchase,
+                                                onReady = { recoverPurchase(it) },
                                             )
                                         },
                                     )
                                 }
                             }
-                            else -> {
+                        }
+                        if (pending == null) {
+                            if (otherPending != null) item {
+                                Text("خرید مستقل برای این پرامپت • پرداخت جدید است و خرید قبلی حفظ می‌شود",
+                                    color = AiOrange, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
+                            }
                                 item {
                                     PaymentCard(
                                         price = price,
                                         connected = bazaarConnected,
                                         message = bazaarMessage,
                                         paymentNotice = config.paymentNotice,
-                                        enabled = !state.referencePreparing && !state.referencePath.isNullOrBlank() && state.checkoutStage == null,
+                                        enabled = !recoveryBusy && !state.generating && !state.reconciling && !state.referencePreparing && !state.referencePath.isNullOrBlank() && state.checkoutStage == null,
                                         busyText = state.checkoutStage,
                                         onPay = ::startNewPurchase,
                                         onRetryGeneration = null,
                                         onReconnect = ::connectBazaar,
                                     )
                                 }
-                            }
                         }
                     }
 
@@ -1151,7 +1168,7 @@ private fun RecoveryCard(
                 Spacer(Modifier.weight(1f))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        if (receiptSaved) "پرداخت این پرامپت ثبت شده" else "یک پرداخت نیمه‌تمام پیدا شد",
+                        if (receiptSaved) "رسید خرید این پرامپت ثبت شده" else "یک پرداخت نیمه‌تمام پیدا شد",
                         color = Color.White,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 16.sp,
