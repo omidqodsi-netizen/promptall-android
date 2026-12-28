@@ -24,6 +24,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -74,6 +77,7 @@ data class PendingAiPurchase(
 data class AiImageUiState(
     val loading: Boolean = true,
     val profileLoading: Boolean = false,
+    val historyFailed: Boolean = false,
     val config: AiAppConfig? = null,
     val profile: AiProfile? = null,
     val history: List<AiHistoryItem> = emptyList(),
@@ -104,6 +108,40 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         )
     )
     val state: StateFlow<AiImageUiState> = _state.asStateFlow()
+
+    private val inbox = application.getSharedPreferences("studio_inbox", Context.MODE_PRIVATE)
+    private var latest = inbox.getLong("latest", 0L)
+    private var seen = inbox.getLong("seen", 0L)
+    private val _unread = MutableStateFlow(latest > seen)
+    val unread = _unread.asStateFlow()
+
+    private fun recordReady(id: Long, baseline: Boolean = false) {
+        if (baseline && !inbox.contains("seen") && latest == 0L) seen = id
+        latest = maxOf(latest, id)
+        inbox.edit().putLong("latest", latest).putLong("seen", seen).apply()
+        _unread.value = latest > seen
+    }
+
+    fun markHistorySeen(items: List<AiHistoryItem>) {
+        val visible = items.filter { !it.imageUrl.isNullOrBlank() }.maxOfOrNull { it.id } ?: return
+        if (visible <= seen) return
+        seen = visible
+        inbox.edit().putLong("seen", seen).apply()
+        _unread.value = latest > seen
+    }
+
+    suspend fun watchPendingHistory() {
+        if (!_state.value.loading && identity.token().isNotBlank()) loadHistory()
+        state.map { ui ->
+            !ui.loading && !ui.generating && !ui.reconciling && ui.checkoutStage == null &&
+                ui.pendingPurchases.any { !it.purchaseToken.isNullOrBlank() }
+        }.distinctUntilChanged().collectLatest { pending ->
+            if (pending) repeat(24) {
+                delay(if (it < 6) 5000L else 15000L)
+                if (!_state.value.profileLoading) loadHistory()
+            }
+        }
+    }
 
     init {
         initialize()
@@ -162,21 +200,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
      * Re-check the server switch on every Generate tap. This makes the admin
      * kill-switch effective immediately without requiring an app restart.
      */
-    fun checkGenerationAvailability(onResult: (Boolean, String) -> Unit) {
-        viewModelScope.launch {
-            runCatching { api.config(System.currentTimeMillis()) }
-                .onSuccess { cfg ->
-                    _state.value = _state.value.copy(config = cfg)
-                    val allowed = cfg.enabled && cfg.bazaarEnabled
-                    onResult(
-                        allowed,
-                        if (allowed) "" else cfg.disabledMessage.ifBlank { "متأسفانه فعلاً این قابلیت در دسترس نیست." },
-                    )
-                }
-                .onFailure {
-                    onResult(false, "وضعیت قابلیت ساخت تصویر قابل بررسی نیست؛ اتصال اینترنت را بررسی کنید.")
-                }
-        }
+    suspend fun refreshAvailability(): AiAppConfig {
+        val fresh = withContext(Dispatchers.IO) { api.config(System.currentTimeMillis()) }
+        _state.value = _state.value.copy(config = fresh)
+        return fresh
     }
 
     fun clearResult(keepReference: Boolean = true) {
@@ -272,6 +299,8 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         onReady: (PendingAiPurchase) -> Unit,
         onCannotReuse: (() -> Unit)? = null,
     ) {
+        val ui = _state.value
+        if (ui.checkoutStage != null || ui.referencePreparing || ui.generating || ui.reconciling) return
         val token = identity.token()
         if (token.isBlank()) {
             initialize()
@@ -355,6 +384,8 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun preparePurchase(prompt: PromptDto, onReady: (PreparePurchaseResponse) -> Unit) {
+        val ui = _state.value
+        if (ui.checkoutStage != null || ui.referencePreparing || ui.generating || ui.reconciling) return
         val token = identity.token()
         if (token.isBlank()) {
             initialize()
@@ -365,9 +396,15 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             _state.value = _state.value.copy(error = "اول یک عکس واضح از چهره خودتان انتخاب کنید.")
             return
         }
+        _state.value = _state.value.copy(checkoutStage = "در حال آماده‌سازی خرید…", error = null)
         viewModelScope.launch {
-            _state.value = _state.value.copy(checkoutStage = "در حال آماده‌سازی خرید…", error = null)
-            runCatching { api.preparePurchase(token, PreparePurchaseRequest(prompt.id)) }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    api.preparePurchase(token, PreparePurchaseRequest(prompt.id)).also {
+                        check(it.success && it.purchaseId > 0 && it.payload.isNotBlank())
+                    }
+                }
+            }
                 .onSuccess { prepared ->
                     identity.savePendingPurchase(
                         id = prepared.purchaseId,
@@ -408,7 +445,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
 
     fun purchaseFailed(purchaseId: Long, message: String?) {
         val pending = identity.pendingPurchaseById(purchaseId)
-        if (pending?.purchaseToken.isNullOrBlank()) identity.removePendingPurchase(purchaseId)
+        // Keep the receipt-recovery route when Bazaar's payment UI already opened.
+        if (pending != null && !pending.flowStarted && pending.purchaseToken.isNullOrBlank()) {
+            identity.removePendingPurchase(purchaseId)
+        }
         refreshPendingState(activeId = null)
         _state.value = _state.value.copy(
             checkoutStage = null,
@@ -574,6 +614,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         viewModelScope.launch {
+            _state.value = _state.value.copy(checkoutStage = "در حال بررسی وضعیت ساخت…")
             // First ask the server. If a timed-out request already completed, never generate twice.
             val preflight = runCatching { api.purchaseStatus(identity.token(), purchaseId) }.getOrNull()
             if (preflight != null && applyPurchaseStatus(pending, preflight)) return@launch
@@ -610,6 +651,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }.onSuccess { response ->
+                if (response.imageUrl.isNotBlank()) recordReady(response.generationId)
                 identity.removePendingPurchase(purchaseId)
                 _state.value = _state.value.copy(
                     generating = false,
@@ -663,20 +705,29 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private var historyRequest = 0L
+
     fun loadHistory() {
         val token = identity.token()
         if (token.isBlank()) return
+        val request = ++historyRequest
         viewModelScope.launch {
             _state.value = _state.value.copy(profileLoading = true)
-            runCatching { api.history(token) }
+            runCatching { api.history(token).also { check(it.success) } }
                 .onSuccess { response ->
+                    if (request != historyRequest) return@onSuccess
+                    val ready = response.items.filter { !it.imageUrl.isNullOrBlank() }
+                    recordReady(ready.maxOfOrNull { it.id } ?: 0L, baseline = true)
                     _state.value = _state.value.copy(
                         profileLoading = false,
+                        historyFailed = false,
                         history = response.items,
                         profile = response.profile,
                     )
                 }
-                .onFailure { _state.value = _state.value.copy(profileLoading = false) }
+                .onFailure {
+                    if (request == historyRequest) _state.value = _state.value.copy(profileLoading = false, historyFailed = true)
+                }
         }
     }
 
@@ -762,6 +813,7 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
         )
 
         if (status.completed && status.imageUrl.isNotBlank()) {
+            recordReady(status.generationId)
             identity.removePendingPurchase(pending.purchaseId)
             _state.value = if (surfaceCompletedResult) {
                 _state.value.copy(
@@ -836,6 +888,10 @@ class AiImageViewModel(application: Application) : AndroidViewModel(application)
                         imageUrl = status.promptImageUrl,
                     )
                     if (status.status == "used" || status.status == "superseded" || (status.completed && status.imageUrl.isNotBlank())) {
+                        if (status.imageUrl.isNotBlank()) {
+                            recordReady(status.generationId)
+                            loadHistory()
+                        }
                         identity.removePendingPurchase(purchase.purchaseId)
                     }
                 }
@@ -1011,12 +1067,17 @@ private class AiAppIdentity(context: Context) {
         savePendingList(allPendingPurchases().map { if (it.purchaseId == id) block(it) else it })
     }
 
+    // Checkout reads the same snapshot several times before opening Bazaar.
+    // Key by stored JSON so receipt updates and migrations invalidate it immediately.
+    private var cachedPending: Pair<String, List<PendingAiPurchase>>? = null
+
     private fun allPendingPurchases(): List<PendingAiPurchase> {
         val raw = prefs.getString(pendingKey, null).orEmpty()
         if (raw.isBlank()) return emptyList()
+        cachedPending?.let { if (it.first == raw) return it.second }
         return runCatching {
             val array = JSONArray(raw)
-            buildList {
+            buildList<PendingAiPurchase> {
                 for (i in 0 until array.length()) {
                     val o = array.optJSONObject(i) ?: continue
                     val id = o.optLong("purchaseId")
@@ -1047,12 +1108,13 @@ private class AiAppIdentity(context: Context) {
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).also { cachedPending = raw to it }
     }
 
     private fun savePendingList(list: List<PendingAiPurchase>) {
         val array = JSONArray()
-        list.sortedByDescending { it.createdAt }.take(20).forEach { p ->
+        val snapshot = list.sortedByDescending { it.createdAt }.take(20)
+        snapshot.forEach { p ->
             array.put(
                 JSONObject().apply {
                     put("purchaseId", p.purchaseId)
@@ -1075,7 +1137,9 @@ private class AiAppIdentity(context: Context) {
                 }
             )
         }
-        prefs.edit().putString(pendingKey, array.toString()).apply()
+        val raw = array.toString()
+        prefs.edit().putString(pendingKey, raw).apply()
+        cachedPending = raw to snapshot
     }
 
     private fun migrateLegacyIfNeeded() {

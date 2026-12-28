@@ -73,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,48 +129,100 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
     private var payment: Payment? = null
     private var connection: Connection? = null
     private var configuredKey: String? = null
+    private var connecting = false
+    private var generation = 0
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     fun isBazaarInstalled(): Boolean = runCatching {
         activity.packageManager.getPackageInfo("com.farsitel.bazaar", 0)
     }.isSuccess
 
+    fun isConnected(): Boolean = runCatching {
+        connection?.getState() == ConnectionState.Connected
+    }.getOrDefault(false)
+
+    // Never deliver callbacks from a connection we intentionally replaced/closed.
+    private fun deliver(session: Int, callback: (Boolean, String?) -> Unit, ok: Boolean, error: String?) {
+        mainHandler.post {
+            if (session == generation) callback(ok, error)
+        }
+    }
+
+    /** Safe to call again after disconnect or when returning to the app. */
     fun configure(rsaPublicKey: String, onState: (Boolean, String?) -> Unit) {
         if (!isBazaarInstalled()) {
             onState(false, "کافه‌بازار روی این گوشی نصب نیست یا در دسترس نیست.")
             return
         }
-        if (rsaPublicKey.isBlank()) {
+        val key = rsaPublicKey.trim()
+        if (key.isBlank()) {
             onState(false, "کلید عمومی پرداخت بازار روی سرور تنظیم نشده است.")
             return
         }
-        if (configuredKey == rsaPublicKey && connection?.getState() == ConnectionState.Connected) {
+        if (configuredKey == key && isConnected()) {
             onState(true, null)
             return
         }
+        // Avoid creating duplicate simultaneous service bindings.
+        if (configuredKey == key && connecting) return
+
+        // Invalidates old callback generation before disconnecting the old service.
         disconnect()
-        configuredKey = rsaPublicKey
+        configuredKey = key
+        val session = generation
         val p = Payment(
             context = activity,
             config = PaymentConfiguration(
-                localSecurityCheck = SecurityCheck.Enable(rsaPublicKey = rsaPublicKey),
+                localSecurityCheck = SecurityCheck.Enable(rsaPublicKey = key),
                 shouldSupportSubscription = false,
             ),
         )
         payment = p
-        connection = p.connect {
-            connectionSucceed { onState(true, null) }
-            connectionFailed { onState(false, it.message ?: "اتصال به سرویس پرداخت کافه‌بازار برقرار نشد.") }
-            disconnected { onState(false, "ارتباط با کافه‌بازار قطع شد.") }
+        connecting = true
+        try {
+            connection = p.connect {
+                connectionSucceed {
+                    if (session == generation) {
+                        connecting = false
+                        deliver(session, onState, true, null)
+                    }
+                }
+                connectionFailed { failure ->
+                    if (session == generation) {
+                        connecting = false
+                        android.util.Log.w("PromptAllBilling", "Bazaar billing connection failed", failure)
+                        deliver(session, onState, false,
+                            failure.message?.takeIf { it.isNotBlank() }
+                                ?: "اتصال به سرویس پرداخت کافه‌بازار برقرار نشد.")
+                    }
+                }
+                disconnected {
+                    if (session == generation) {
+                        connecting = false
+                        android.util.Log.w("PromptAllBilling", "Bazaar billing service disconnected")
+                        deliver(session, onState, false, "ارتباط با کافه‌بازار قطع شد. دوباره متصل شوید.")
+                    }
+                }
+            }
+        } catch (failure: Throwable) {
+            if (session == generation) {
+                connecting = false
+                android.util.Log.w("PromptAllBilling", "Could not start Bazaar billing connection", failure)
+                deliver(session, onState, false,
+                    failure.message?.takeIf { it.isNotBlank() }
+                        ?: "شروع اتصال به سرویس پرداخت بازار ممکن نشد.")
+            }
         }
     }
 
     fun loadPrice(productId: String, onResult: (String?, String?) -> Unit) {
         val p = payment ?: return onResult(null, "اتصال بازار آماده نیست.")
-        if (connection?.getState() != ConnectionState.Connected) return onResult(null, "اتصال بازار آماده نیست.")
+        if (!isConnected()) return onResult(null, "اتصال بازار آماده نیست.")
         p.getInAppSkuDetails(listOf(productId)) {
             getSkuDetailsSucceed { list ->
-                val sku = list.firstOrNull { it.sku == productId } ?: list.firstOrNull()
-                onResult(sku?.price, if (sku == null) "محصول پرداختی در بازار پیدا نشد." else null)
+                // Never display a different SKU's price if the requested product is absent.
+                val sku = list.firstOrNull { it.sku == productId }
+                onResult(sku?.price, if (sku == null) "محصول پرداختی در بازار پیدا نشد؛ شناسه محصول را بررسی کنید." else null)
             }
             getSkuDetailsFailed { onResult(null, it.message ?: "دریافت قیمت از بازار انجام نشد.") }
         }
@@ -184,8 +237,8 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
         onFailure: (String?) -> Unit,
     ) {
         val p = payment
-        if (p == null || connection?.getState() != ConnectionState.Connected) {
-            onFailure("اتصال پرداخت بازار آماده نیست.")
+        if (p == null || !isConnected()) {
+            onFailure("اتصال پرداخت بازار آماده نیست؛ اتصال مجدد را بزنید.")
             return
         }
         p.purchaseProduct(
@@ -209,9 +262,7 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
             purchaseSucceed { onSuccess(it) }
             purchaseCanceled { onCanceled() }
             purchaseFailed { failure ->
-                // A consumable that was paid but not consumed is reported by Bazaar
-                // as already owned on the next purchase attempt. Query owned purchases
-                // and recover that receipt instead of turning it into a new-payment error.
+                // An already-owned consumable may have succeeded before the UI received a result.
                 recoverOwnedProduct(
                     productId = prepared.productId,
                     onFound = onOwnedPurchase,
@@ -227,7 +278,7 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
         onMissing: () -> Unit,
     ) {
         val p = payment ?: return onMissing()
-        if (connection?.getState() != ConnectionState.Connected) return onMissing()
+        if (!isConnected()) return onMissing()
         p.getPurchasedProducts {
             querySucceed { purchases ->
                 val owned = purchases.firstOrNull { it.productId == productId }
@@ -239,7 +290,7 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
 
     fun findPendingPurchase(productId: String, payload: String, onResult: (PurchaseInfo?, String?) -> Unit) {
         val p = payment ?: return onResult(null, "اتصال بازار آماده نیست.")
-        if (connection?.getState() != ConnectionState.Connected) return onResult(null, "اتصال بازار آماده نیست.")
+        if (!isConnected()) return onResult(null, "اتصال بازار آماده نیست.")
         p.getPurchasedProducts {
             querySucceed { purchases ->
                 val exact = purchases.firstOrNull { it.productId == productId && it.payload == payload }
@@ -251,7 +302,7 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
 
     fun consume(purchaseToken: String, onSuccess: () -> Unit, onFailure: (String?) -> Unit) {
         val p = payment
-        if (p == null || connection?.getState() != ConnectionState.Connected) {
+        if (p == null || !isConnected()) {
             onFailure("اتصال بازار برای نهایی‌کردن خرید آماده نیست.")
             return
         }
@@ -262,12 +313,14 @@ class BazaarBillingManager(private val activity: ComponentActivity) {
     }
 
     fun disconnect() {
+        generation += 1
+        connecting = false
         runCatching { connection?.disconnect() }
         connection = null
         payment = null
+        configuredKey = null
     }
 }
-
 @Composable
 fun AiGenerateScreen(
     prompt: PromptDto,
@@ -282,7 +335,7 @@ fun AiGenerateScreen(
     val billing = remember(activity) { BazaarBillingManager(activity) }
     var bazaarConnected by remember { mutableStateOf(false) }
     var bazaarMessage by remember { mutableStateOf<String?>(null) }
-    var price by remember { mutableStateOf<String?>(null) }
+    var price by remember(state.config?.productId, state.config?.rsaPublicKey) { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     var recoveryBusy by remember { mutableStateOf(false) }
 
@@ -294,9 +347,32 @@ fun AiGenerateScreen(
         if (ok && uri != null) vm.stageReference(context, uri)
     }
 
+    var retry by remember(prompt.id) { mutableStateOf(0) }
+    var checking by remember(prompt.id) { mutableStateOf(true) }
+    var checkFailed by remember(prompt.id) { mutableStateOf(false) }
+    LaunchedEffect(state.error) {
+        if (state.error != null) recoveryBusy = false
+    }
     val config = state.config
-    LaunchedEffect(config?.rsaPublicKey, config?.productId) {
-        val cfg = config ?: return@LaunchedEffect
+    LaunchedEffect(prompt.id, state.loading, retry) {
+        if (state.loading) return@LaunchedEffect
+        checking = true
+        checkFailed = false
+        try {
+            vm.refreshAvailability()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            checkFailed = true
+        }
+        checking = false
+    }
+    val currentCheckoutStage = rememberUpdatedState(state.checkoutStage)
+    fun connectBazaar() {
+        val cfg = config ?: return
+        if (!cfg.enabled || !cfg.bazaarEnabled) return
+        price = null
+        bazaarMessage = null
         billing.configure(cfg.rsaPublicKey) { connected, message ->
             bazaarConnected = connected
             bazaarMessage = message
@@ -305,8 +381,26 @@ fun AiGenerateScreen(
                     price = loadedPrice
                     if (error != null) bazaarMessage = error
                 }
+            } else {
+                price = null
             }
         }
+    }
+    LaunchedEffect(config?.rsaPublicKey, config?.productId, config?.enabled, config?.bazaarEnabled) {
+        if (config?.enabled == true && config.bazaarEnabled) connectBazaar()
+    }
+    // A Bazaar purchase briefly moves our Activity out of the foreground.
+    // Reconnect on return only when NOT inside an active checkout/verification.
+    DisposableEffect(activity, billing, config) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
+                !billing.isConnected() && currentCheckoutStage.value == null
+            ) {
+                connectBazaar()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
     }
     DisposableEffect(billing) { onDispose { billing.disconnect() } }
 
@@ -321,11 +415,8 @@ fun AiGenerateScreen(
     val currentReconciling = state.reconciling && state.generationPostId == prompt.id
     val saveImage = rememberImageSaveAction()
 
-    LaunchedEffect(prompt.id) {
-        vm.enterPrompt(prompt.id)
-    }
-
     LaunchedEffect(pending?.purchaseId) {
+        if (state.checkoutStage != null || state.generating || state.reconciling) return@LaunchedEffect
         pending?.let { vm.refreshPendingPurchase(it, surfaceCompletedResult = true) }
     }
     LaunchedEffect(otherPending?.purchaseId) {
@@ -377,7 +468,30 @@ fun AiGenerateScreen(
     }
 
     fun startNewPurchase() {
+        if (checking || checkFailed || state.loading) return
+        if (!billing.isConnected()) {
+            connectBazaar()
+            vm.showError("اتصال کافه‌بازار قطع است. پس از اتصال مجدد، پرداخت را تکرار کنید.")
+            return
+        }
+        val quotedSku = config?.productId
+        if (price == null || quotedSku.isNullOrBlank()) {
+            connectBazaar()
+            vm.showError("در حال دریافت قیمت از بازار هستیم. پس از نمایش قیمت، دوباره بزنید.")
+            return
+        }
         vm.preparePurchase(prompt) { prepared ->
+            if (prepared.productId != quotedSku || !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                vm.purchaseCancelled(prepared.purchaseId)
+                vm.showError("پرداخت شروع نشد. قیمت را بررسی کنید و دوباره بزنید.")
+                return@preparePurchase
+            }
+            // Preparing on the server is asynchronous; the Bazaar service can drop meanwhile.
+            if (!billing.isConnected()) {
+                connectBazaar()
+                vm.purchaseFailed(prepared.purchaseId, "اتصال کافه‌بازار هنگام آماده‌سازی قطع شد؛ دوباره تلاش کنید.")
+                return@preparePurchase
+            }
             billing.purchase(
                 prepared = prepared,
                 onStarted = { vm.purchaseFlowStarted(prepared.purchaseId) },
@@ -420,7 +534,18 @@ fun AiGenerateScreen(
             )
 
             when {
-                state.loading -> LoadingCenter("در حال آماده‌سازی استودیو…")
+                state.loading || (checking && (config == null || !config.enabled || !config.bazaarEnabled)) ->
+                    LoadingCenter("در حال آماده‌سازی استودیو…")
+                checkFailed || state.profile == null -> Column(
+                    Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text("اتصال به استودیو برقرار نشد", color = Color.White)
+                    OutlinedButton(onClick = {
+                        if (state.profile == null) vm.initialize() else retry++
+                    }) { Text("تلاش دوباره") }
+                }
                 config == null || !config.enabled || !config.bazaarEnabled -> AiDisabledState(
                     state.error ?: config?.disabledMessage.orEmpty().ifBlank { "متأسفانه فعلاً این قابلیت در دسترس نیست." }
                 )
@@ -429,6 +554,7 @@ fun AiGenerateScreen(
                     contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 34.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (checking) item { BusyButton("در حال بررسی سرویس ساخت تصویر…") }
                     item { PromptPreviewCard(prompt) }
                     item {
                         StepStrip(
@@ -497,7 +623,20 @@ fun AiGenerateScreen(
                                 }
                             )
                         }
+                    } else if (checking) {
+                        item { Text("پرداخت پس از تأیید سرویس فعال می‌شود", color = AiMuted, fontSize = 12.sp) }
+                    } else if (state.checkoutStage != null) {
+                        item { BusyButton(state.checkoutStage.orEmpty()) }
                     } else {
+                        if (!bazaarConnected && (pending != null || otherPending != null)) {
+                            item {
+                                OutlinedButton(onClick = ::connectBazaar, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(Icons.Default.Refresh, null)
+                                    Spacer(Modifier.width(7.dp))
+                                    Text("اتصال مجدد به کافه‌بازار")
+                                }
+                            }
+                        }
                         when {
                             pending != null -> {
                                 item {
@@ -542,10 +681,11 @@ fun AiGenerateScreen(
                                         connected = bazaarConnected,
                                         message = bazaarMessage,
                                         paymentNotice = config.paymentNotice,
-                                        enabled = !state.referencePath.isNullOrBlank() && state.checkoutStage == null,
+                                        enabled = !state.referencePreparing && !state.referencePath.isNullOrBlank() && state.checkoutStage == null,
                                         busyText = state.checkoutStage,
                                         onPay = ::startNewPurchase,
                                         onRetryGeneration = null,
+                                        onReconnect = ::connectBazaar,
                                     )
                                 }
                             }
@@ -566,6 +706,9 @@ fun AiProfileScreen(vm: AiImageViewModel, onBack: () -> Unit) {
     var preview by remember { mutableStateOf<AiHistoryItem?>(null) }
     val saveImage = rememberImageSaveAction()
     LaunchedEffect(Unit) { vm.loadHistory() }
+    LaunchedEffect(state.history, state.profileLoading) {
+        if (!state.profileLoading) vm.markHistorySeen(state.history)
+    }
 
     Box(
         Modifier.fillMaxSize().background(
@@ -583,7 +726,13 @@ fun AiProfileScreen(vm: AiImageViewModel, onBack: () -> Unit) {
                 onRefresh = vm::loadHistory,
             )
             when {
-                state.profileLoading && state.history.isEmpty() -> LoadingCenter("در حال دریافت تصاویر شما…")
+                (state.loading || state.profileLoading) && state.history.isEmpty() -> LoadingCenter("در حال دریافت تصاویر شما…")
+                (state.historyFailed || state.profile == null) && state.history.isEmpty() -> {
+                    OutlinedButton(
+                        onClick = { if (state.profile == null) vm.initialize() else vm.loadHistory() },
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    ) { Text("دریافت تصاویر ناموفق بود، دوباره تلاش کن") }
+                }
                 state.history.isEmpty() -> EmptyProfile()
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
@@ -894,6 +1043,7 @@ private fun PaymentCard(
     busyText: String?,
     onPay: () -> Unit,
     onRetryGeneration: (() -> Unit)?,
+    onReconnect: () -> Unit,
 ) {
     Surface(
         Modifier.fillMaxWidth(),
@@ -953,6 +1103,14 @@ private fun PaymentCard(
                     onPay,
                     enabled && connected && price != null,
                 )
+            }
+            if (busyText == null && (!connected || price == null)) {
+                Spacer(Modifier.height(9.dp))
+                OutlinedButton(onClick = onReconnect, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Refresh, null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("اتصال مجدد و دریافت قیمت از بازار")
+                }
             }
             Spacer(Modifier.height(9.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
@@ -1158,7 +1316,7 @@ private fun GenerationProgressCard(message: String = "در حال ساخت تص�
             Spacer(Modifier.height(15.dp))
             Text(message, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
             Text(
-                "چهره مرجع و تمام جزئیات پرامپت در حال پردازش است. معمولاً کمی زمان می‌برد.",
+                "برای دیدن نتیجه بعداً به «تصاویر من» در پروفایل سر بزن. وقتی عکس آماده شد، کنار پروفایلت یک نشان سبز می‌بینی.",
                 color = AiMuted,
                 fontSize = 10.sp,
                 lineHeight = 16.sp,
@@ -1455,7 +1613,7 @@ private fun saveImageToGallery(context: Context, url: String, id: Long) {
         val result = runCatching {
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "PromptAll-Android/3.10.8")
+                .header("User-Agent", "PromptAll-Android/${ir.promptall.app.BuildConfig.VERSION_NAME}")
                 .build()
             imageSaveClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")

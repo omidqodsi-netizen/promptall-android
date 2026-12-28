@@ -127,6 +127,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -227,17 +228,17 @@ private fun PromptAllApp(
     val aiVm: AiImageViewModel = viewModel()
 
     fun openAiGenerator(item: PromptDto) {
-        aiVm.checkGenerationAvailability { allowed, message ->
-            if (allowed) {
-                aiVm.enterPrompt(item.id)
-                aiGeneratePrompt = item
-            } else {
-                Toast.makeText(
-                    context,
-                    message.ifBlank { "متأسفانه فعلاً این قابلیت در دسترس نیست." },
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
+        if (aiGeneratePrompt != null) return
+        aiVm.enterPrompt(item.id)
+        aiGeneratePrompt = item
+    }
+
+    val unread by aiVm.unread.collectAsStateWithLifecycle()
+    val studioOwner = LocalLifecycleOwner.current
+    LaunchedEffect(aiVm, studioOwner) {
+        // Only poll while visible and a paid request still needs a result.
+        studioOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            aiVm.watchPendingHistory()
         }
     }
 
@@ -615,6 +616,28 @@ private fun PromptAllApp(
                         )
                     }
                 }
+            }
+        }
+
+        val canShowReady = unread && !showAiProfile && !showAbout && aiGeneratePrompt == null
+        var showReady by remember(canShowReady) { mutableStateOf(canShowReady) }
+        LaunchedEffect(canShowReady) {
+            if (canShowReady) {
+                delay(9000L)
+                showReady = false
+            }
+        }
+        if (showReady) {
+            Surface(
+                onClick = { showAiProfile = true },
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                    .padding(bottom = if (detailPrompt == null) 102.dp else 90.dp),
+                color = Color(0xFF165943), shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, Color(0xFF58D9A6)),
+            ) {
+                Text("تصویرت آماده‌ست  •  مشاهده در تصاویر من", color = Color.White,
+                    fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp))
             }
         }
 
@@ -1636,12 +1659,18 @@ private fun AppHeader(
             Spacer(Modifier.width(9.dp))
         }
         if (onProfileClick != null) {
-            HeaderCircleButton(
-                onClick = onProfileClick,
-                contentDescription = "پروفایل و تصاویر ساخته‌شده",
-                accent = true,
-            ) {
-                Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = PurpleSoft)
+            val studio: AiImageViewModel = viewModel()
+            val hasNewImage by studio.unread.collectAsStateWithLifecycle()
+            Box {
+                HeaderCircleButton(
+                    onClick = onProfileClick,
+                    contentDescription = if (hasNewImage) "تصویر جدید آماده است، تصاویر من" else "پروفایل و تصاویر ساخته‌شده",
+                    accent = true,
+                ) {
+                    Icon(Icons.Default.Person, null, Modifier.size(22.dp), tint = PurpleSoft)
+                }
+                if (hasNewImage) Box(Modifier.align(Alignment.TopEnd).size(12.dp)
+                    .background(Color(0xFF56F5AC), CircleShape))
             }
             Spacer(Modifier.width(9.dp))
         }
@@ -2881,330 +2910,314 @@ private fun PromptDetailScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 34.dp),
-        verticalArrangement = Arrangement.spacedBy(0.dp),
-    ) {
-        item(key = "hero-${item.id}") {
-            Box(
-                modifier = Modifier.fillMaxWidth().height(410.dp),
-            ) {
-                AsyncImage(
-                    model = item.image.url,
-                    contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f).statusBarsPadding(),
+            contentPadding = PaddingValues(bottom = 60.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            item(key = "hero-${item.id}") {
                 Box(
-                    Modifier.fillMaxSize().background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color(0x66000000),
-                                Color.Transparent,
-                                Color(0x22000000),
-                                Color(0xF2050608),
+                    modifier = Modifier.fillMaxWidth().height(410.dp),
+                ) {
+                    AsyncImage(
+                        model = item.image.url,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color(0x66000000),
+                                    Color.Transparent,
+                                    Color(0x22000000),
+                                    Color(0xF2050608),
+                                )
                             )
                         )
                     )
-                )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    HeaderCircleButton(
-                        onClick = onBack,
-                        contentDescription = "بازگشت",
-                    ) {
-                        Icon(Icons.Default.ArrowBack, null, Modifier.size(23.dp), tint = Color.White)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    HeaderCircleButton(
-                        onClick = { sharePrompt(context, item) },
-                        contentDescription = "اشتراک‌گذاری پرامپت",
-                    ) {
-                        Icon(Icons.Default.Share, null, Modifier.size(21.dp), tint = Color.White)
-                    }
-                    Spacer(Modifier.width(9.dp))
-                    HeaderCircleButton(
-                        onClick = onFavorite,
-                        contentDescription = if (favorite) "حذف از علاقه‌مندی" else "افزودن به علاقه‌مندی",
-                    ) {
-                        Icon(
-                            if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            null,
-                            Modifier.size(22.dp),
-                            tint = if (favorite) Color(0xFFFF5872) else Color.White,
-                        )
-                    }
-                }
-
-                Column(
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
-                    horizontalAlignment = Alignment.End,
-                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (!aiModelLabel.isNullOrBlank()) {
-                            DetailBadge(text = aiModelLabel)
-                            if (!categoryLabel.isNullOrBlank() && !categorySlug.isNullOrBlank()) {
-                                Spacer(Modifier.width(7.dp))
+                        HeaderCircleButton(
+                            onClick = onBack,
+                            contentDescription = "بازگشت",
+                        ) {
+                            Icon(Icons.Default.ArrowBack, null, Modifier.size(23.dp), tint = Color.White)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        HeaderCircleButton(
+                            onClick = { sharePrompt(context, item) },
+                            contentDescription = "اشتراک‌گذاری پرامپت",
+                        ) {
+                            Icon(Icons.Default.Share, null, Modifier.size(21.dp), tint = Color.White)
+                        }
+                        Spacer(Modifier.width(9.dp))
+                        HeaderCircleButton(
+                            onClick = onFavorite,
+                            contentDescription = if (favorite) "حذف از علاقه‌مندی" else "افزودن به علاقه‌مندی",
+                        ) {
+                            Icon(
+                                if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                null,
+                                Modifier.size(22.dp),
+                                tint = if (favorite) Color(0xFFFF5872) else Color.White,
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                        horizontalAlignment = Alignment.End,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!aiModelLabel.isNullOrBlank()) {
+                                DetailBadge(text = aiModelLabel)
+                                if (!categoryLabel.isNullOrBlank() && !categorySlug.isNullOrBlank()) {
+                                    Spacer(Modifier.width(7.dp))
+                                    DetailBadge(
+                                        text = categoryLabel.orEmpty(),
+                                        iconCategory = true,
+                                        onClick = { onCategoryClick(categorySlug.orEmpty()) },
+                                    )
+                                }
+                            } else if (!categoryLabel.isNullOrBlank() && !categorySlug.isNullOrBlank()) {
                                 DetailBadge(
                                     text = categoryLabel.orEmpty(),
                                     iconCategory = true,
                                     onClick = { onCategoryClick(categorySlug.orEmpty()) },
                                 )
-                            }
-                        } else if (!categoryLabel.isNullOrBlank() && !categorySlug.isNullOrBlank()) {
-                            DetailBadge(
-                                text = categoryLabel.orEmpty(),
-                                iconCategory = true,
-                                onClick = { onCategoryClick(categorySlug.orEmpty()) },
-                            )
-                        } else if (isVideoPrompt) {
-                            DetailBadge(text = "پرامپت ویدئویی", iconVideo = true)
-                        } else {
-                            DetailBadge(text = "پرامپت")
-                        }
-                    }
-                    Spacer(Modifier.height(9.dp))
-                    Text(
-                        item.title,
-                        modifier = Modifier.fillMaxWidth(),
-                        color = Color.White,
-                        fontSize = 25.sp,
-                        lineHeight = 33.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        textAlign = TextAlign.Right,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        if (!isVideoPrompt) {
-            item(key = "generate-${item.id}") {
-                Surface(
-                    onClick = { onGenerate(item) },
-                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 5.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color(0xFF21152F),
-                    contentColor = Color.White,
-                    border = BorderStroke(1.dp, Color(0xFF70479A)),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Surface(shape = RoundedCornerShape(50), color = Color(0xFF14251A)) {
-                            Text(
-                                "پرداخت امن بازار",
-                                color = Color(0xFF87D99E),
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("با چهره خودت بساز", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
-                            Text("عکس خودت را انتخاب کن؛ همین پرامپت خودکار اجرا می‌شود", color = MutedText, fontSize = 9.sp, textAlign = TextAlign.Right)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Surface(modifier = Modifier.size(44.dp), shape = CircleShape, color = Color(0xFF7C3AED)) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(21.dp))
+                            } else if (isVideoPrompt) {
+                                DetailBadge(text = "پرامپت ویدئویی", iconVideo = true)
+                            } else {
+                                DetailBadge(text = "پرامپت")
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        item(key = "prompt-${item.id}") {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                DetailSectionTitle(
-                    title = "متن پرامپت",
-                    subtitle = "متن‌های بلند داخل همین کادر اسکرول می‌شوند",
-                )
-                Spacer(Modifier.height(10.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color(0xE6101116),
-                    border = BorderStroke(1.dp, CardBorder),
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(17.dp)) {
-                        val promptScroll = rememberScrollState()
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 110.dp, max = 220.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color(0xFF0B0C10))
-                                .padding(13.dp)
-                                .verticalScroll(promptScroll),
-                        ) {
-                            Text(
-                                item.promptText,
-                                modifier = Modifier.fillMaxWidth(),
-                                color = Color(0xFFE3E3E7),
-                                fontSize = 13.sp,
-                                lineHeight = 21.sp,
-                                textAlign = TextAlign.Left,
-                            )
-                        }
-                        if (promptScroll.maxValue > 0) {
-                            Text(
-                                "برای دیدن ادامه متن داخل کادر بالا اسکرول کنید",
-                                modifier = Modifier.fillMaxWidth().padding(top = 7.dp),
-                                color = MutedText,
-                                fontSize = 8.5.sp,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                        Spacer(Modifier.height(14.dp))
-                        Surface(
-                            onClick = {
-                                copyPrompt(context, item.promptText)
-                                copied = true
-                            },
+                        Spacer(Modifier.height(9.dp))
+                        Text(
+                            item.title,
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(17.dp),
-                            color = if (copied) Color(0xFF202A23) else Color(0xFF241735),
-                            contentColor = if (copied) Color(0xFF8DDB9D) else PurpleSoft,
-                            border = BorderStroke(
-                                1.dp,
-                                if (copied) Color(0xFF3B6444) else Color(0xFF5A397B),
-                            ),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
+                            color = Color.White,
+                            fontSize = 25.sp,
+                            lineHeight = 33.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            textAlign = TextAlign.Right,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            item(key = "prompt-${item.id}") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    DetailSectionTitle(
+                        title = "متن پرامپت",
+                        subtitle = "متن‌های بلند داخل همین کادر اسکرول می‌شوند",
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(24.dp),
+                        color = Color(0xE6101116),
+                        border = BorderStroke(1.dp, CardBorder),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(17.dp)) {
+                            val promptScroll = rememberScrollState()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 110.dp, max = 220.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xFF0B0C10))
+                                    .padding(13.dp)
+                                    .verticalScroll(promptScroll),
                             ) {
-                                Icon(
-                                    if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-                                    null,
-                                    Modifier.size(20.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (copied) "پرامپت کپی شد" else "کپی پرامپت",
+                                    item.promptText,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = Color(0xFFE3E3E7),
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.ExtraBold,
+                                    lineHeight = 21.sp,
+                                    textAlign = TextAlign.Left,
                                 )
+                            }
+                            if (promptScroll.maxValue > 0) {
+                                Text(
+                                    "برای دیدن ادامه متن داخل کادر بالا اسکرول کنید",
+                                    modifier = Modifier.fillMaxWidth().padding(top = 7.dp),
+                                    color = MutedText,
+                                    fontSize = 8.5.sp,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Surface(
+                                onClick = {
+                                    copyPrompt(context, item.promptText)
+                                    copied = true
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(17.dp),
+                                color = if (copied) Color(0xFF202A23) else Color(0xFF241735),
+                                contentColor = if (copied) Color(0xFF8DDB9D) else PurpleSoft,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (copied) Color(0xFF3B6444) else Color(0xFF5A397B),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                        null,
+                                        Modifier.size(20.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (copied) "پرامپت کپی شد" else "کپی پرامپت",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        item(key = "ai-${item.id}") {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 17.dp),
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp)) {
+            item(key = "ai-${item.id}") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 17.dp),
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp)) {
+                        DetailSectionTitle(
+                            title = "باز کردن در AI",
+                            subtitle = "پرامپت به اپ انتخابی فرستاده می‌شود؛ بدون باز کردن مرورگر",
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        reverseLayout = true,
+                    ) {
+                        items(AiDestinations, key = { it.name }) { destination ->
+                            AiDestinationCard(
+                                destination = destination,
+                                onClick = { openInAi(context, destination, item.promptText) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "similar-title-${item.id}") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 25.dp),
+                ) {
                     DetailSectionTitle(
-                        title = "باز کردن در AI",
-                        subtitle = "پرامپت به اپ انتخابی فرستاده می‌شود؛ بدون باز کردن مرورگر",
+                        title = "پرامپت‌های مشابه",
+                        subtitle = "چند پیشنهاد نزدیک به همین موضوع",
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    reverseLayout = true,
-                ) {
-                    items(AiDestinations, key = { it.name }) { destination ->
-                        AiDestinationCard(
-                            destination = destination,
-                            onClick = { openInAi(context, destination, item.promptText) },
+            }
+
+            item(key = "similar-${item.id}") {
+                when {
+                    similarLoading -> {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            reverseLayout = true,
+                        ) {
+                            items(4) { LatestPromptSkeleton() }
+                        }
+                    }
+                    similarItems.isNotEmpty() -> {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            reverseLayout = true,
+                        ) {
+                            items(similarItems, key = { it.id }) { similar ->
+                                SimilarPromptCard(
+                                    item = similar,
+                                    onClick = { onSimilarClick(similar) },
+                                )
+                            }
+                        }
+                    }
+                    similarError != null -> {
+                        Surface(
+                            onClick = onRetrySimilar,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color(0xFF101116),
+                            border = BorderStroke(1.dp, CardBorder),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    "پرامپت مشابه دریافت نشد",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text("برای تلاش دوباره لمس کنید", color = PurpleSoft, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    else -> {
+                        Text(
+                            "فعلاً پیشنهاد مشابهی پیدا نشد.",
+                            modifier = Modifier.fillMaxWidth().padding(22.dp),
+                            color = MutedText,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
             }
         }
-
-        item(key = "similar-title-${item.id}") {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 25.dp),
+        if (!isVideoPrompt && item.supportsImageGeneration()) {
+            Surface(
+                onClick = { onGenerate(item) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
+                shape = RoundedCornerShape(21.dp),
+                shadowElevation = 8.dp,
+                border = BorderStroke(1.dp, Color(0xFFC9A7FF)),
             ) {
-                DetailSectionTitle(
-                    title = "پرامپت‌های مشابه",
-                    subtitle = "چند پیشنهاد نزدیک به همین موضوع",
-                )
-            }
-        }
-
-        item(key = "similar-${item.id}") {
-            when {
-                similarLoading -> {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        reverseLayout = true,
-                    ) {
-                        items(4) { LatestPromptSkeleton() }
-                    }
-                }
-                similarItems.isNotEmpty() -> {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        reverseLayout = true,
-                    ) {
-                        items(similarItems, key = { it.id }) { similar ->
-                            SimilarPromptCard(
-                                item = similar,
-                                onClick = { onSimilarClick(similar) },
-                            )
-                        }
-                    }
-                }
-                similarError != null -> {
-                    Surface(
-                        onClick = onRetrySimilar,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color(0xFF101116),
-                        border = BorderStroke(1.dp, CardBorder),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                "پرامپت مشابه دریافت نشد",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text("برای تلاش دوباره لمس کنید", color = PurpleSoft, fontSize = 11.sp)
-                        }
-                    }
-                }
-                else -> {
-                    Text(
-                        "فعلاً پیشنهاد مشابهی پیدا نشد.",
-                        modifier = Modifier.fillMaxWidth().padding(22.dp),
-                        color = MutedText,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
-                    )
+                Row(
+                    Modifier.fillMaxWidth().background(Brush.horizontalGradient(
+                        listOf(Color(0xFF6230CC), Color(0xFFA02487))
+                    )).padding(horizontal = 12.dp, vertical = 15.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("با چهره خودت بساز", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                    Spacer(Modifier.width(10.dp))
+                    Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(23.dp))
                 }
             }
         }
